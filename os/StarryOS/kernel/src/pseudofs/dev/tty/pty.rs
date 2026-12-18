@@ -3,9 +3,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use axpoll::IoEvents;
 use axpoll_set::PollSet;
+use linux_raw_sys::general::{ONLCR, OPOST};
 use ringbuf::{
     Cons, HeapRb, Prod,
-    traits::{Consumer, Producer},
+    traits::{Consumer, Observer, Producer},
 };
 
 use super::{
@@ -214,21 +215,31 @@ impl PtyLink {
     }
 }
 
-pub struct PtyReader(SharedConsumer, Arc<AtomicBool>);
+pub struct PtyReader(SharedConsumer, Arc<AtomicBool>, Arc<PollSet>);
 
 impl PtyReader {
-    pub fn new(consumer: SharedConsumer, writer_closed: Arc<AtomicBool>) -> Self {
-        Self(consumer, writer_closed)
+    pub fn new(
+        consumer: SharedConsumer,
+        writer_closed: Arc<AtomicBool>,
+        writer_poll: Arc<PollSet>,
+    ) -> Self {
+        Self(consumer, writer_closed, writer_poll)
     }
 }
 
 impl TtyRead for PtyReader {
     fn read(&mut self, buf: &mut [u8]) -> usize {
-        read_pty_buffer(&mut self.0.lock(), buf)
+        let count = read_pty_buffer(&mut self.0.lock(), buf);
+        if count != 0 {
+            // Publish the consumed bytes before notifying the writer.
+            unsafe { self.2.wake(IoEvents::OUT) };
+        }
+        count
     }
 
     fn discard_input(&mut self) -> crate::StarryResult<()> {
         self.0.lock().clear();
+        unsafe { self.2.wake(IoEvents::OUT) };
         Ok(())
     }
 
@@ -238,13 +249,14 @@ impl TtyRead for PtyReader {
 }
 
 #[derive(Clone)]
-pub struct PtyWriter(
-    Arc<RawSpinLock<Prod<Buffer>>>,
-    SharedConsumer,
-    Arc<PollSet>,
-    Arc<PtyLink>,
-    bool,
-);
+pub struct PtyWriter {
+    producer: Arc<RawSpinLock<Prod<Buffer>>>,
+    consumer: SharedConsumer,
+    peer_poll: Arc<PollSet>,
+    link: Arc<PtyLink>,
+    master: bool,
+    local_poll: Arc<PollSet>,
+}
 
 impl PtyWriter {
     pub fn new(
@@ -253,24 +265,28 @@ impl PtyWriter {
         poll_rx: Arc<PollSet>,
         link: Arc<PtyLink>,
         master: bool,
+        poll_tx: Arc<PollSet>,
     ) -> Self {
-        Self(
-            Arc::new(RawSpinLock::new(Prod::new(buffer))),
+        Self {
+            producer: Arc::new(RawSpinLock::new(Prod::new(buffer))),
             consumer,
-            poll_rx,
+            peer_poll: poll_rx,
             link,
             master,
-        )
+            local_poll: poll_tx,
+        }
     }
 }
 
 impl TtyWrite for PtyWriter {
     fn opened(&self) -> crate::StarryResult<()> {
-        self.3.opening(self.4)
+        self.link.opening(self.master)?;
+        unsafe { self.peer_poll.wake(IoEvents::OUT) };
+        Ok(())
     }
 
     fn closing(&self) {
-        self.3.closing(self.4);
+        self.link.closing(self.master);
     }
 
     fn write(&self, buf: &[u8]) {
@@ -281,15 +297,73 @@ impl TtyWrite for PtyWriter {
     }
 
     fn try_write(&self, buf: &[u8]) -> usize {
-        let read = write_pty_buffer(&mut self.0.lock(), buf);
+        let read = write_pty_buffer(&mut self.producer.lock(), buf);
         // PTY bytes are committed before waking the peer reader.
-        unsafe { self.2.wake(IoEvents::IN) };
+        unsafe { self.peer_poll.wake(IoEvents::IN) };
         read
     }
 
+    fn write_output(&self, buf: &[u8], term: Option<&Termios2>) -> crate::StarryResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let closed = self.link.end_closed(!self.master).load(Ordering::Acquire);
+        if closed {
+            return Err(crate::StarryError::Io);
+        }
+        let translate = term.is_some_and(|term| term.has_oflag(OPOST) && term.has_oflag(ONLCR));
+        let written = if translate {
+            let mut producer = self.producer.lock();
+            let mut consumed = 0;
+            for piece in buf.split_inclusive(|&byte| byte == b'\n') {
+                let Some(prefix) = piece.strip_suffix(b"\n") else {
+                    consumed += producer.push_slice(piece);
+                    break;
+                };
+                let count = producer.push_slice(prefix);
+                consumed += count;
+                if count != prefix.len() || producer.vacant_len() < 2 {
+                    break;
+                }
+                producer.push_slice(b"\r\n");
+                consumed += 1;
+            }
+            drop(producer);
+            if consumed != 0 {
+                // Publish both bytes of a translated newline before waking.
+                unsafe { self.peer_poll.wake(IoEvents::IN) };
+            }
+            consumed
+        } else {
+            self.try_write(buf)
+        };
+        if written == 0 {
+            Err(crate::StarryError::WouldBlock)
+        } else {
+            Ok(written)
+        }
+    }
+
+    fn output_events(&self) -> IoEvents {
+        if self.link.end_closed(!self.master).load(Ordering::Acquire) {
+            IoEvents::HUP
+        } else if self.producer.lock().vacant_len() != 0 {
+            IoEvents::OUT
+        } else {
+            IoEvents::empty()
+        }
+    }
+
+    fn output_poll_source(&self) -> Option<&PollSet> {
+        Some(&self.local_poll)
+    }
+
     fn discard_output(&self) -> crate::StarryResult<()> {
-        let _producer = self.0.lock();
-        self.1.lock().clear();
+        {
+            let _producer = self.producer.lock();
+            self.consumer.lock().clear();
+        }
+        unsafe { self.local_poll.wake(IoEvents::OUT) };
         Ok(())
     }
 
@@ -297,7 +371,10 @@ impl TtyWrite for PtyWriter {
         // `closing()` already published the hangup under the link lock; wake
         // the peer so a blocked poll()/read() observes it once the bytes
         // buffered before the close are drained.
-        unsafe { self.2.wake(IoEvents::IN) };
+        unsafe {
+            self.peer_poll
+                .wake_all(IoEvents::IN | IoEvents::OUT | IoEvents::HUP)
+        };
     }
 
     fn update_termios(
@@ -312,11 +389,11 @@ impl TtyWrite for PtyWriter {
         }
         self.termios_changed(old, new)?;
         publish();
-        if self.4 {
+        if self.master {
             // The master shares `Terminal::termios` with the slave's
             // interrupt-driven line discipline; wake its input pump so a
             // canonical -> non-canonical update flushes any buffered line.
-            unsafe { self.2.wake(IoEvents::IN) };
+            unsafe { self.peer_poll.wake(IoEvents::IN) };
         }
         Ok(())
     }
@@ -349,13 +426,18 @@ pub(crate) fn create_pty_pair() -> (Arc<PtyDriver>, Arc<PtyDriver>, Arc<PtyLink>
         terminal.clone(),
         super::TtyOrigin::Pty,
         TtyConfig {
-            reader: PtyReader::new(slave_to_master_consumer.clone(), slave_closed.clone()),
+            reader: PtyReader::new(
+                slave_to_master_consumer.clone(),
+                slave_closed.clone(),
+                poll_rx_slave.clone(),
+            ),
             writer: PtyWriter::new(
                 master_to_slave.clone(),
                 master_to_slave_consumer.clone(),
                 poll_rx_slave.clone(),
                 link.clone(),
                 true,
+                poll_rx_master.clone(),
             ),
             process_mode: ProcessMode::Passive(poll_rx_master.clone()),
         },
@@ -365,13 +447,18 @@ pub(crate) fn create_pty_pair() -> (Arc<PtyDriver>, Arc<PtyDriver>, Arc<PtyLink>
         terminal,
         super::TtyOrigin::Pty,
         TtyConfig {
-            reader: PtyReader::new(master_to_slave_consumer, master_closed),
+            reader: PtyReader::new(
+                master_to_slave_consumer,
+                master_closed,
+                poll_rx_master.clone(),
+            ),
             writer: PtyWriter::new(
                 slave_to_master,
                 slave_to_master_consumer,
-                poll_rx_master,
+                poll_rx_master.clone(),
                 link.clone(),
                 false,
+                poll_rx_slave.clone(),
             ),
             process_mode: ProcessMode::InterruptDriven {
                 input: poll_rx_slave,

@@ -360,7 +360,13 @@ impl File {
             Some(writer) => writer.write(src),
             None => inner.write(src),
         };
-        let result: StarryResult<usize> = if likely(self.is_blocking()) {
+        let result: StarryResult<usize> = if let Some(device) = self
+            .device
+            .as_ref()
+            .filter(|device| device.driver.write_has_backpressure())
+        {
+            self.write_backpressured_stream(device, src)
+        } else if likely(self.is_blocking()) {
             Ok(write(src)?)
         } else {
             let task = current_user_task();
@@ -383,6 +389,50 @@ impl File {
             crate::file::inotify::notify_modify_path(&path);
         }
         result
+    }
+
+    fn write_backpressured_stream(
+        &self,
+        device: &DeviceOpen,
+        src: &mut IoSrc,
+    ) -> StarryResult<usize> {
+        self.inner().access(FileFlags::WRITE)?;
+        let task = current_user_task();
+        let nonblocking = self.nonblocking();
+        let mut buffer = [0; ax_io::DEFAULT_BUF_SIZE];
+        let mut total = 0;
+        while !src.is_empty() {
+            let limit = src.remaining().min(buffer.len());
+            let count = match src.read(&mut buffer[..limit]) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(_) if total > 0 => return Ok(total),
+                Err(error) => return Err(error.into()),
+            };
+            let mut pending = &buffer[..count];
+            while !pending.is_empty() {
+                // Retry the same staged bytes after a wake, even if reading
+                // the original source advanced its cursor or faulted pages in.
+                let written = match block_on_user(
+                    &task,
+                    poll_io(self, IoEvents::OUT, nonblocking, || {
+                        Ok(device.driver.write_at(pending, 0)?)
+                    }),
+                )
+                .into_result()
+                .map_err(StarryError::from)
+                .and_then(core::convert::identity)
+                {
+                    Ok(0) => return Ok(total),
+                    Ok(written) => written,
+                    Err(_) if total > 0 => return Ok(total),
+                    Err(error) => return Err(error),
+                };
+                total += written;
+                pending = &pending[written..];
+            }
+        }
+        Ok(total)
     }
 
     fn stage_packet_record(src: &mut IoSrc<'_>) -> StarryResult<Vec<u8>> {

@@ -23,7 +23,7 @@ use starry_signal::{SignalInfo, Signo};
 pub(crate) use self::pts::{DevPtsOptions, PtsInstance};
 use self::terminal::{
     Terminal, WindowSize,
-    ldisc::{LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite, write_output_bytes},
+    ldisc::{LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite},
     termios::{Termios, Termios2},
 };
 pub use self::{
@@ -257,13 +257,14 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        if self.is_ptm {
-            self.writer.write(buf);
-        } else {
-            let term = self.terminal.load_termios();
-            write_output_bytes(&self.writer, term.as_ref(), buf);
-        }
-        Ok(buf.len())
+        let term = (!self.is_ptm).then(|| self.terminal.load_termios());
+        self.writer
+            .write_output(buf, term.as_deref())
+            .map_err(VfsError::from)
+    }
+
+    fn write_has_backpressure(&self) -> bool {
+        self.writer.output_poll_source().is_some()
     }
 
     fn ioctl(&self, current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {
@@ -463,7 +464,7 @@ fn apply_termios_update<W: TtyWrite>(
 impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
     fn poll(&self) -> IoEvents {
         let _ = self.writer.open();
-        let mut events = IoEvents::OUT | self.terminal.job_control.poll();
+        let mut events = self.writer.output_events() | self.terminal.job_control.poll();
         if self.is_ptm || events.contains(IoEvents::IN) {
             events.set(IoEvents::IN, self.ldisc.lock().poll_read());
         }
@@ -478,6 +479,11 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
         let _ = self.writer.open();
         if !self.is_ptm {
             unsafe { self.terminal.job_control.register_shared(sink, events) };
+        }
+        if let Some(source) = self.writer.output_poll_source()
+            && events.intersects(IoEvents::OUT | IoEvents::HUP)
+        {
+            unsafe { sink.register_shared(source, events & (IoEvents::OUT | IoEvents::HUP)) };
         }
         if events.contains(IoEvents::IN) {
             let source = self.ldisc.lock().rx_poll_source();
@@ -496,6 +502,15 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
                 self.terminal
                     .job_control
                     .register_shared(sink.as_shared(), events)
+            };
+        }
+        if let Some(source) = self.writer.output_poll_source()
+            && events.intersects(IoEvents::OUT | IoEvents::HUP)
+        {
+            // Capacity can satisfy multiple pending writes and poll observers.
+            unsafe {
+                sink.as_shared()
+                    .register_shared(source, events & (IoEvents::OUT | IoEvents::HUP))
             };
         }
         if events.contains(IoEvents::IN) {

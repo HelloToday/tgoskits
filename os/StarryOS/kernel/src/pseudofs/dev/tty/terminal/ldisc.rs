@@ -92,6 +92,25 @@ pub trait TtyWrite: Send + Sync + 'static {
         buf.len()
     }
 
+    /// Write user output and report the number of original bytes accepted.
+    fn write_output(&self, buf: &[u8], term: Option<&Termios2>) -> StarryResult<usize> {
+        if let Some(term) = term {
+            write_output_bytes(self, term, buf);
+        } else {
+            self.write(buf);
+        }
+        Ok(buf.len())
+    }
+
+    /// Output readiness and its notification source for backpressured devices.
+    fn output_events(&self) -> IoEvents {
+        IoEvents::OUT
+    }
+
+    fn output_poll_source(&self) -> Option<&PollSet> {
+        None
+    }
+
     fn flush_echo_before_input(&self) -> bool {
         false
     }

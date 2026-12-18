@@ -35,6 +35,11 @@ pub trait DeviceDriver: Send + Sync {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
     /// Writes data to the device at the specified offset.
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
+    /// Whether stream writes can reject a chunk until the device is writable.
+    fn write_has_backpressure(&self) -> bool {
+        false
+    }
+
     /// Manipulates the underlying device parameters of special files.
     fn ioctl(
         &self,
