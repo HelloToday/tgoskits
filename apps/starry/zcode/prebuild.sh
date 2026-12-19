@@ -523,6 +523,9 @@ export PATH="/usr/local/bin:/usr/bin:/bin:/sbin"
 exec /usr/bin/node /usr/bin/zcode-suite.mjs
 L2WRAPPER
     chmod 0755 "$overlay_dir/usr/bin/zcode-l2-test.sh"
+    for script in zcode-fixtures.mjs zcode-network.mjs zcode-interaction.mjs zcode-real-session.mjs; do
+        install -Dm0644 "$app_dir/tests/$script" "$overlay_dir/usr/bin/$script"
+    done
 }
 
 stage_tui_runtime() {

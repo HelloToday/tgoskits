@@ -1,0 +1,261 @@
+diff --git a/apps/zcode-cli/docs/design/v2/auth-login.md b/apps/zcode-cli/docs/design/v2/auth-login.md
+index 3e81371c..4f3e9a44 100644
+--- a/apps/zcode-cli/docs/design/v2/auth-login.md
++++ b/apps/zcode-cli/docs/design/v2/auth-login.md
+@@ -274,6 +274,16 @@ manual API key is submitted through the TUI, the local user transcript row must
+ redact the key and render only `/login <provider>-coding-plan-api-key
+ <redacted>`.
+ 
++Manual API key inputs accept terminal bracketed-paste events as well as typed
++characters. Paste is routed to the active selection input exactly once, decoded
++as UTF-8, and never forwarded to the chat composer. The single-line input drops
++control characters (including CR/LF); pasted newlines never submit the key.
++Only an explicit Enter saves it. The existing masked display, Ctrl+U clear,
++Backspace editing and Esc return-to-choices behavior also apply after paste.
++Pastes during selection menus, pending authorization, approvals or read-only
++views must not leak into a hidden composer. With no such overlay, ordinary chat
++paste continues through the existing editor path.
++
+ ## Personal Configuration and Runtime Resolution
+ 
+ Setup uses `NodePersonalProviderConfigRepository` and
+diff --git a/apps/zcode-cli/packages/tui/src/app-keyboard.ts b/apps/zcode-cli/packages/tui/src/app-keyboard.ts
+index 7090b24b..fd6ce449 100644
+--- a/apps/zcode-cli/packages/tui/src/app-keyboard.ts
++++ b/apps/zcode-cli/packages/tui/src/app-keyboard.ts
+@@ -1,6 +1,6 @@
+ import type { KeyEvent } from "@mbears/opentui-core";
+ import type { TuiWorkflowExpansionControls } from "./app-workflow-controller.js";
+-import { useKeyboard } from "@mbears/opentui-react";
++import { useKeyboard, usePaste } from "@mbears/opentui-react";
+ import { useCallback, useRef } from "react";
+ import type { Dispatch, MutableRefObject, SetStateAction } from "react";
+ import { handleApprovalKey } from "./app-approval.js";
+@@ -133,6 +133,26 @@ export function useTuiKeyboardControls({
+   const ctrlCExitGuardRef = useRef<CtrlCExitGuard>(createCtrlCExitGuard());
+   const sidebarShortcutRef = useRef<SidebarShortcutState>(createSidebarShortcutState());
+ 
++  usePaste((event) => {
++    if (!readOnlyView && approvalQueue.length === 0 && !selection) return;
++
++    // 框架将整段粘贴独立分发为 paste，useKeyboard 收不到；覆盖层必须消费它，
++    // 避免密钥落入隐藏的聊天编辑器。仍由原 selection input 持有唯一输入状态。
++    event.preventDefault();
++    event.stopPropagation();
++    if (readOnlyView || approvalQueue.length > 0 || !selection?.input || selection.pending) return;
++
++    const text = Array.from(new TextDecoder().decode(event.bytes))
++      .filter((character) => character >= " " && character !== "\x7f")
++      .join("");
++    if (!text) return;
++    setSelection((current) =>
++      current?.input && !current.pending
++        ? { ...current, input: { ...current.input, value: `${current.input.value}${text}` } }
++        : current,
++    );
++  });
++
+   useKeyboard(
+     useCallback(
+       (key: KeyEvent) => {
+diff --git a/apps/zcode-cli/packages/tui/tests/tui-selection-panel.test.ts b/apps/zcode-cli/packages/tui/tests/tui-selection-panel.test.ts
+index 99bcf879..f060b197 100644
+--- a/apps/zcode-cli/packages/tui/tests/tui-selection-panel.test.ts
++++ b/apps/zcode-cli/packages/tui/tests/tui-selection-panel.test.ts
+@@ -1,15 +1,133 @@
+ import assert from "node:assert/strict";
+ import test from "node:test";
++import React, { act } from "react";
+ import type { KeyEvent } from "@mbears/opentui-core";
++import { testRender } from "@mbears/opentui-react/test-utils";
+ import { getZCodeCopy } from "@zcode/i18n";
+ import { filterSelectionItems, handleSelectionKey } from "../src/app-input.js";
+ import type { SelectionState } from "../src/app-model.js";
+ import { palette } from "../src/app-model.js";
+ import { visibleSelectionItemWindow } from "../src/app-selection-keyboard.js";
+ import { SelectionPanel } from "../src/app-selection-panel.js";
++import { TuiApp } from "../src/app.js";
++import type { TuiPromptInput } from "../src/types.js";
+ 
+ const EN_COPY = getZCodeCopy("en-US").tui;
+ 
++test("bracketed API key paste stays masked, editable and out of the chat composer", async () => {
++  const submitted: TuiPromptInput[] = [];
++  const setup = {
++    ...baseSelection,
++    filterable: false,
++    items: [
++      {
++        ...baseSelection.items[2],
++        command: "/login bigmodel-coding-plan-api-key",
++        id: "bigmodel-coding-plan-api-key",
++        primary: "BigModel Coding Plan API Key",
++      },
++    ],
++    selectedIndex: 0,
++  };
++  const view = await testRender(
++    React.createElement(TuiApp, {
++      copySelection: async () => ({ kind: "empty" }),
++      hasCopyableSelection: () => false,
++      onExit: () => undefined,
++      options: {
++        stdin: process.stdin,
++        stdout: process.stdout,
++        stderr: process.stderr,
++        submitPrompt: async (input) => {
++          submitted.push(input);
++          return input === "/login" ? { response: "", selection: setup } : { response: "saved" };
++        },
++      },
++    }),
++    { height: 30, width: 110, exitOnCtrlC: false, kittyKeyboard: true, otherModifiersMode: true },
++  );
++  const action = async (run: () => void | Promise<void>) => {
++    await act(async () => {
++      await run();
++    });
++    await act(async () => {
++      await view.renderOnce();
++    });
++  };
++  try {
++    await action(() => view.mockInput.pasteBracketedText("/login"));
++    await action(() => view.mockInput.pressEnter());
++    await action(() => view.mockInput.pressEnter());
++    await action(() => view.mockInput.pasteBracketedText("PASTE_TEST_123\r\n"));
++    let frame = view.captureCharFrame();
++    assert.ok(frame.includes("> *************"), frame);
++    assert.equal(frame.includes("PASTE_TEST_123"), false);
++    assert.deepEqual(submitted, ["/login"]);
++
++    await action(() => view.mockInput.pressKeys(["\x15"]));
++    assert.ok(view.captureCharFrame().includes("> Paste API key"));
++    await action(() => view.mockInput.typeText("x"));
++    await action(() => view.mockInput.pasteBracketedText("TEST_KEY"));
++    await action(() => view.mockInput.pressBackspace());
++    await action(() => view.mockInput.pressEnter());
++    assert.deepEqual(submitted, ["/login", "/login bigmodel-coding-plan-api-key xTEST_KE"]);
++    frame = view.captureCharFrame();
++    assert.equal(frame.includes("xTEST_KE"), false);
++
++    await action(() => view.mockInput.pasteBracketedText("ordinary chat"));
++    await action(() => view.mockInput.pressEnter());
++    assert.equal(submitted.at(-1), "ordinary chat");
++  } finally {
++    await act(async () => view.renderer.destroy());
++  }
++});
++
++test("pastes in selection choices and cancelled API input never reach the composer", async () => {
++  const submitted: TuiPromptInput[] = [];
++  const view = await testRender(
++    React.createElement(TuiApp, {
++      copySelection: async () => ({ kind: "empty" }),
++      hasCopyableSelection: () => false,
++      onExit: () => undefined,
++      options: {
++        stdin: process.stdin,
++        stdout: process.stdout,
++        stderr: process.stderr,
++        submitPrompt: async (input) => {
++          submitted.push(input);
++          return { response: "", selection: { ...baseSelection, selectedIndex: 2 } };
++        },
++      },
++    }),
++    { height: 30, width: 110, exitOnCtrlC: false, kittyKeyboard: true, otherModifiersMode: true },
++  );
++  const action = async (run: () => void | Promise<void>) => {
++    await act(async () => {
++      await run();
++    });
++    await act(async () => {
++      await view.renderOnce();
++    });
++  };
++  try {
++    await action(() => view.mockInput.typeText("/login"));
++    await action(() => view.mockInput.pressEnter());
++    await action(() => view.mockInput.pressEnter());
++    await action(() => view.mockInput.pasteBracketedText("CANCELLED_TEST"));
++    await action(() => view.mockInput.pressEscape());
++    assert.ok(
++      view.captureCharFrame().includes("Choose a login or API key setup method."),
++      view.captureCharFrame(),
++    );
++    await action(() => view.mockInput.pasteBracketedText("MENU_TEST"));
++    await action(() => view.mockInput.pressEscape());
++    await action(() => view.mockInput.pressEnter());
++    assert.deepEqual(submitted, ["/login"]);
++  } finally {
++    await act(async () => view.renderer.destroy());
++  }
++});
++
+ test("renders non-filterable selections without a filter prompt", () => {
+   const panel = SelectionPanel({
+     contentWidth: 72,
+@@ -24,7 +142,10 @@ test("renders non-filterable selections without a filter prompt", () => {
+ 
+   const textNodes = collectTextNodes(panel);
+ 
+-  assert.equal(textNodes.some((node) => node.text.includes("filter:")), false);
++  assert.equal(
++    textNodes.some((node) => node.text.includes("filter:")),
++    false,
++  );
+   assert.ok(textNodes.some((node) => node.text === baseSelection.help));
+   assert.ok(textNodes.some((node) => node.text === "Z.AI Coding Plan"));
+   const detailNode = textNodes.find((node) => node.text.includes("Open browser login"));
+@@ -48,7 +169,7 @@ test("non-filterable selections ignore typed filter keys", () => {
+     key("x"),
+     selection,
+     (next) => {
+-      selection = typeof next === "function" ? next(selection) : next ?? selection;
++      selection = typeof next === "function" ? next(selection) : (next ?? selection);
+     },
+     (status) => statuses.push(status),
+     async (value) => {
+@@ -112,7 +233,10 @@ test("pending selections replace options and keep escape as cancel", () => {
+   const textNodes = collectTextNodes(panel);
+ 
+   assert.ok(textNodes.some((node) => node.text === "Waiting for Z.AI authorization"));
+-  assert.equal(textNodes.some((node) => node.text === "Z.AI Coding Plan"), false);
++  assert.equal(
++    textNodes.some((node) => node.text === "Z.AI Coding Plan"),
++    false,
++  );
+ });
+ 
+ test("pending selection escape aborts and restores setup choices", () => {
+@@ -136,7 +260,7 @@ test("pending selection escape aborts and restores setup choices", () => {
+     key("escape"),
+     selection,
+     (next) => {
+-      selection = typeof next === "function" ? next(selection) : next ?? selection;
++      selection = typeof next === "function" ? next(selection) : (next ?? selection);
+     },
+     (status) => statuses.push(status),
+     async () => undefined,
+@@ -163,7 +287,7 @@ test("pending row submission preserves the selection panel while it waits", () =
+     key("return"),
+     selection,
+     (next) => {
+-      selection = typeof next === "function" ? next(selection) : next ?? selection;
++      selection = typeof next === "function" ? next(selection) : (next ?? selection);
+     },
+     (status) => statuses.push(status),
+     async (value, options) => {
+@@ -211,7 +335,10 @@ test("input selections replace options with an inline hidden input", () => {
+ 
+   assert.ok(textNodes.some((node) => node.text === "Enter Z.AI Coding Plan API Key"));
+   assert.ok(textNodes.some((node) => node.text === "> **********"));
+-  assert.equal(textNodes.some((node) => node.text === "BigModel Coding Plan"), false);
++  assert.equal(
++    textNodes.some((node) => node.text === "BigModel Coding Plan"),
++    false,
++  );
+ });
+ 
+ test("input row submission stays in the setup panel before saving the key", () => {

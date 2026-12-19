@@ -2,6 +2,8 @@
 
 在 StarryOS 上适配并验证 [`zai-org/ZCode`](https://github.com/zai-org/ZCode)（`v4.2.0`，commit `82a618d43999f50b22115cfba5d602ec2c6b9e8b`，`@zcode/cli 0.18.4`）。
 
+团队接手请先阅读[启动、配置与验收交接](handoff/README.md)。
+
 ## 运行前提
 
 - 运行 `zcode`（基于 Node.js `>= 24`）修改进程标题（`process.title` / libuv `uv_setup_args`）时，需要内核用户栈参数区满足从低到高连续布局（参见 [PR #3357](https://github.com/rcore-os/tgoskits/pull/3357)）。
